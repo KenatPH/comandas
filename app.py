@@ -9,6 +9,7 @@ if sys.platform != "win32" and "QT_QPA_PLATFORM" not in os.environ:
 import json
 import threading
 import queue
+import socket
 from collections import deque
 import tempfile
 import subprocess
@@ -1885,6 +1886,7 @@ class MainWindow(QMainWindow):
         self.httpd: Optional[ThreadingHTTPServer] = None
         self.cloudflared_process: Optional[subprocess.Popen] = None
         self.cloudflared_url: Optional[str] = None
+        self.cloudflared_metrics_url: Optional[str] = None
         self.cloudflared_thread: Optional[threading.Thread] = None
         self._cloudflared_stop_event = threading.Event()
         self._cloudflared_lock = threading.Lock()
@@ -2038,8 +2040,9 @@ class MainWindow(QMainWindow):
                     print(f"⚠️ [{ts}] [Watchdog] El proceso de cloudflared no está activo o no tiene URL. Se regenerará el túnel...")
                     _log_debug("Watchdog: el proceso de cloudflared no está corriendo o no tiene URL.")
                 else:
-                    # Comprobación B: Disponibilidad HTTP real a través del túnel público
+                    # Comprobación B: Disponibilidad HTTP real a través del túnel público (con respaldo /ready + DoH)
                     is_healthy, status_msg = self._check_tunnel_health(self.cloudflared_url)
+                    ts = time.strftime("%H:%M:%S")
                     if is_healthy:
                         consecutive_failures = 0
                         regen_backoff = CLOUDFLARE_BACKOFF_INITIAL
@@ -2076,13 +2079,104 @@ class MainWindow(QMainWindow):
 
         _log_debug("Watchdog de Cloudflare detenido.")
 
+    @staticmethod
+    def _pick_free_local_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("localhost", 0))
+            return int(s.getsockname()[1])
+
+    @staticmethod
+    def _format_connection_error(exc: Exception) -> str:
+        raw = re.sub(r"\s+", " ", str(exc)).strip()
+        if "Caused by " in raw:
+            detail = raw.split("Caused by ", 1)[1].strip()
+            if detail.endswith(")"):
+                detail = detail[:-1].strip()
+        else:
+            detail = raw
+        if len(detail) > 220:
+            detail = detail[:217] + "..."
+        return detail or type(exc).__name__
+
+    def _check_local_server_health(self) -> bool:
+        try:
+            resp = requests.get(
+                "http://localhost:8443/healthz",
+                timeout=4,
+                proxies={"http": None, "https": None},
+                headers={"Connection": "close"},
+            )
+            return resp.status_code == 200
+        except Exception as e:
+            _log_debug(f"Watchdog: error comprobando servidor local /healthz: {e}")
+            return False
+
+    def _check_cloudflared_ready(self) -> Tuple[bool, int, str]:
+        metrics_url = getattr(self, "cloudflared_metrics_url", None)
+        if not metrics_url:
+            return False, 0, "endpoint /ready no disponible"
+        ready_url = f"{metrics_url.rstrip('/')}/ready"
+        try:
+            resp = requests.get(
+                ready_url,
+                timeout=5,
+                proxies={"http": None, "https": None},
+                headers={"Connection": "close"},
+            )
+            ready_conns = 0
+            try:
+                data = resp.json()
+                if isinstance(data, dict):
+                    ready_conns = int(data.get("readyConnections", 0) or 0)
+            except Exception:
+                ready_conns = 0
+            if resp.status_code == 200:
+                if ready_conns >= 1:
+                    return True, ready_conns, f"readyConnections={ready_conns}"
+                return True, 1, "HTTP 200 /ready"
+            return False, 0, f"sin conexiones activas al edge de Cloudflare (HTTP {resp.status_code}, readyConnections={ready_conns})"
+        except Exception as e:
+            return False, 0, f"error consultando /ready ({type(e).__name__})"
+
+    def _check_cloudflare_doh_exists(self, hostname: str) -> Optional[bool]:
+        if not hostname:
+            return None
+        try:
+            saw_nxdomain = False
+            saw_ok_empty = False
+            for rr_type in ("A", "AAAA"):
+                resp = requests.get(
+                    "https://1.1.1.1/dns-query",
+                    params={"name": hostname, "type": rr_type},
+                    headers={"Accept": "application/dns-json", "Connection": "close"},
+                    timeout=6,
+                )
+                if resp.status_code != 200:
+                    return None
+                data = resp.json()
+                status = data.get("Status")
+                answers = data.get("Answer") or []
+                if status == 0 and len(answers) > 0:
+                    return True
+                if status == 3:
+                    saw_nxdomain = True
+                elif status == 0:
+                    saw_ok_empty = True
+            if saw_nxdomain or saw_ok_empty:
+                return False
+            return None
+        except Exception as e:
+            _log_debug(f"Watchdog: no se pudo consultar DoH 1.1.1.1 para {hostname}: {e}")
+            return None
+
     def _check_tunnel_health(self, url: str) -> Tuple[bool, str]:
-        """Realiza hasta 2 intentos rápidos al endpoint /healthz del túnel público para verificar que esté vivo."""
+        """Realiza hasta 2 intentos rápidos a /healthz y respalda con cloudflared /ready + DoH ante fallos de DNS/red local."""
         if not url:
             return False, "URL no configurada"
         health_url = f"{url.rstrip('/')}/healthz"
         max_attempts = 2
         last_error = "Error desconocido"
+        last_kind = "unknown"
 
         for attempt in range(1, max_attempts + 1):
             try:
@@ -2099,25 +2193,62 @@ class MainWindow(QMainWindow):
                     return True, f"HTTP {resp.status_code} OK"
                 _log_debug(f"Watchdog: código HTTP {resp.status_code} desde {health_url} (intento {attempt}/{max_attempts})")
                 last_error = f"HTTP {resp.status_code}"
+                last_kind = "http_error"
             except requests.exceptions.Timeout:
                 last_error = f"Timeout ({CLOUDFLARE_HEALTH_CHECK_TIMEOUT}s)"
+                last_kind = "timeout"
             except requests.exceptions.ConnectionError as ce:
-                detail = str(ce).replace("\n", " ").strip()
-                if len(detail) > 140:
-                    detail = detail[:137] + "..."
-                last_error = f"Error de conexión ({type(ce).__name__}): {detail}" if detail else f"Error de conexión ({type(ce).__name__})"
+                detail = self._format_connection_error(ce)
+                last_error = f"Error de conexión ({type(ce).__name__}): {detail}"
+                last_kind = "connection_error"
             except Exception as e:
                 _log_debug(f"Watchdog: error al validar {health_url}: {e}")
                 last_error = str(e)
+                last_kind = "unknown"
 
             if attempt < max_attempts and self._cloudflared_stop_event.wait(timeout=3):
                 return False, "Monitor detenido"
+
+        # Si Cloudflare respondió un código HTTP de error (404, 502, 530, etc.), el túnel/origen realmente falló
+        if last_kind == "http_error":
+            return False, last_error
+
+        # Ante ConnectionError/Timeout, verificar estado autoritativo local + edge antes de matar el túnel
+        if last_kind in ("connection_error", "timeout"):
+            local_ok = self._check_local_server_health()
+            if not local_ok:
+                return False, f"Servidor local no responde en localhost:8443 | {last_error}"
+
+            ready_ok, ready_conns, ready_msg = self._check_cloudflared_ready()
+            if ready_ok and ready_conns >= 1:
+                hostname = urlparse(url).hostname or ""
+                doh_exists = self._check_cloudflare_doh_exists(hostname)
+                if doh_exists is False:
+                    return False, f"Túnel expirado en Cloudflare (NXDOMAIN) | {last_error}"
+                if doh_exists is True:
+                    return True, f"Edge OK ({ready_msg}); DNS/red local no alcanzó URL pública ({last_error})"
+                err_lower = last_error.lower()
+                if "nameresolutionerror" in err_lower or "getaddrinfo" in err_lower or "failed to resolve" in err_lower:
+                    return True, f"Edge OK ({ready_msg}); DNS local falló ({last_error})"
+            return False, f"{ready_msg} | {last_error}"
 
         return False, last_error
 
     def _launch_cloudflared_with_protocol(self, bin_path: str, protocol: str) -> Tuple[bool, List[str]]:
         """Ejecuta cloudflared con un protocolo específico usando lectura no bloqueante."""
-        cmd = [bin_path, "tunnel", "--no-autoupdate", "--protocol", protocol, "--url", "http://localhost:8443"]
+        metrics_port = self._pick_free_local_port()
+        metrics_url = f"http://localhost:{metrics_port}"
+        cmd = [
+            bin_path,
+            "tunnel",
+            "--no-autoupdate",
+            "--protocol",
+            protocol,
+            "--metrics",
+            f"localhost:{metrics_port}",
+            "--url",
+            "http://localhost:8443",
+        ]
         _log_debug(f"Ejecutando comando: {' '.join(cmd)}")
         print(f"🔌 Iniciando túnel Cloudflare (protocolo {protocol})...")
 
@@ -2160,6 +2291,7 @@ class MainWindow(QMainWindow):
         t_reader.start()
 
         url_pattern = re.compile(r'https://[a-zA-Z0-9-]+\.trycloudflare\.com')
+        metrics_pattern = re.compile(r'Starting metrics server on\s+([^\s/]+)/metrics', re.IGNORECASE)
         recent_lines: "deque[str]" = deque(maxlen=10)
         found_url: Optional[str] = None
         registered = False
@@ -2193,6 +2325,15 @@ class MainWindow(QMainWindow):
                 recent_lines.append(stripped)
                 _log_debug(f"Cloudflared ({protocol}): {stripped}")
 
+            metrics_match = metrics_pattern.search(stripped)
+            if metrics_match:
+                addr = metrics_match.group(1)
+                if addr.startswith("[::]:"):
+                    addr = f"localhost:{addr.split(':', 1)[1]}"
+                elif addr.startswith("0.0.0.0:"):
+                    addr = f"localhost:{addr.split(':', 1)[1]}"
+                metrics_url = f"http://{addr}"
+
             if not found_url:
                 match = url_pattern.search(stripped)
                 if match:
@@ -2215,6 +2356,7 @@ class MainWindow(QMainWindow):
             if not registered:
                 _log_debug(f"Túnel activo sin confirmación explícita de registro aún ({protocol}): {found_url}")
             self.cloudflared_url = found_url
+            self.cloudflared_metrics_url = metrics_url
             self._cloudflare_url_synced = self._send_cloudflare_url_to_server(self.cloudflared_url)
             return True, list(recent_lines)
 
@@ -2282,6 +2424,7 @@ class MainWindow(QMainWindow):
         finally:
             self.cloudflared_process = None
             self.cloudflared_url = None
+            self.cloudflared_metrics_url = None
 
     def _send_cloudflare_url_to_server(self, url: str) -> bool:
         """Envía la URL de cloudflared y la agencia al servidor mediante API"""
