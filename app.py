@@ -57,6 +57,8 @@ CLOUDFLARE_MAX_CONSECUTIVE_FAILURES = 4   # Fallos consecutivos de /healthz ante
 CLOUDFLARE_PROTOCOLS = ("http2", "quic")  # http2 (TCP 443) primero por estabilidad en redes Windows; fallback a quic
 CLOUDFLARE_BACKOFF_INITIAL = 15           # Backoff inicial (s) cuando falla la creación del túnel
 CLOUDFLARE_BACKOFF_MAX = 180              # Backoff máximo (s) para evitar rate-limit de Cloudflare
+CLOUDFLARE_DNS_PROPAGATION_TIMEOUT = 30   # Espera máxima (s) para que 1.1.1.1 publique el subdominio trycloudflare
+CLOUDFLARE_DNS_POLL_INTERVAL = 3          # Intervalo (s) entre consultas DoH durante el arranque
 
 SERVERS = {
     "local":     {"label": "Local",                 "base_url": "http://adminbiz.local"},
@@ -1997,6 +1999,7 @@ class MainWindow(QMainWindow):
         """
         _log_debug("Watchdog de Cloudflare iniciado")
         print("🛡️ Iniciando monitor de túnel Cloudflare...")
+        self._log_cloudflared_version(_find_cloudflared_bin() or "cloudflared")
 
         consecutive_failures = 0
         max_failures = CLOUDFLARE_MAX_CONSECUTIVE_FAILURES
@@ -2138,36 +2141,79 @@ class MainWindow(QMainWindow):
         except Exception as e:
             return False, 0, f"error consultando /ready ({type(e).__name__})"
 
+    def _log_cloudflared_version(self, bin_path: str) -> None:
+        try:
+            creation_flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+            res = subprocess.run(
+                [bin_path, "--version"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                creationflags=creation_flags,
+            )
+            out = (res.stdout or res.stderr or "").strip().splitlines()
+            if out:
+                print(f"ℹ️ Versión de cloudflared: {out[0]}")
+                _log_debug(f"Versión de cloudflared: {out[0]}")
+        except Exception as e:
+            _log_debug(f"No se pudo obtener la versión de cloudflared: {e}")
+
     def _check_cloudflare_doh_exists(self, hostname: str) -> Optional[bool]:
         if not hostname:
             return None
-        try:
-            saw_nxdomain = False
-            saw_ok_empty = False
-            for rr_type in ("A", "AAAA"):
-                resp = requests.get(
-                    "https://1.1.1.1/dns-query",
-                    params={"name": hostname, "type": rr_type},
-                    headers={"Accept": "application/dns-json", "Connection": "close"},
-                    timeout=6,
-                )
-                if resp.status_code != 200:
-                    return None
-                data = resp.json()
-                status = data.get("Status")
-                answers = data.get("Answer") or []
-                if status == 0 and len(answers) > 0:
-                    return True
-                if status == 3:
-                    saw_nxdomain = True
-                elif status == 0:
-                    saw_ok_empty = True
-            if saw_nxdomain or saw_ok_empty:
-                return False
-            return None
-        except Exception as e:
-            _log_debug(f"Watchdog: no se pudo consultar DoH 1.1.1.1 para {hostname}: {e}")
-            return None
+        endpoints = ("https://1.1.1.1/dns-query", "https://cloudflare-dns.com/dns-query")
+        for endpoint in endpoints:
+            try:
+                saw_nxdomain = False
+                saw_ok_empty = False
+                endpoint_failed = False
+                for rr_type in ("A", "AAAA"):
+                    resp = requests.get(
+                        endpoint,
+                        params={"name": hostname, "type": rr_type},
+                        headers={"Accept": "application/dns-json", "Connection": "close"},
+                        timeout=6,
+                    )
+                    if resp.status_code != 200:
+                        endpoint_failed = True
+                        break
+                    data = resp.json()
+                    status = data.get("Status")
+                    answers = data.get("Answer") or []
+                    if status == 0 and len(answers) > 0:
+                        return True
+                    if status == 3:
+                        saw_nxdomain = True
+                    elif status == 0:
+                        saw_ok_empty = True
+                if endpoint_failed:
+                    continue
+                if saw_nxdomain or saw_ok_empty:
+                    return False
+                return None
+            except Exception as e:
+                _log_debug(f"Watchdog: no se pudo consultar DoH ({endpoint}) para {hostname}: {e}")
+                continue
+        return None
+
+    def _wait_for_tunnel_dns_ready(self, url: str, proc: subprocess.Popen) -> Tuple[bool, str]:
+        """Hace polling a DoH 1.1.1.1 sin tocar el DNS local de Windows para evitar caché NXDOMAIN."""
+        hostname = urlparse(url).hostname or ""
+        if not hostname:
+            return False, "Hostname del túnel vacío"
+        deadline = time.time() + CLOUDFLARE_DNS_PROPAGATION_TIMEOUT
+        while not self._cloudflared_stop_event.is_set() and proc.poll() is None:
+            exists = self._check_cloudflare_doh_exists(hostname)
+            if exists is True:
+                return True, "DNS del túnel propagado en Cloudflare (1.1.1.1)"
+            if exists is None:
+                return True, "DoH no disponible; continuando sin pre-verificación DNS"
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                return False, f"Cloudflare no publicó el DNS de {hostname} en {CLOUDFLARE_DNS_PROPAGATION_TIMEOUT}s (NXDOMAIN)"
+            if self._cloudflared_stop_event.wait(timeout=min(CLOUDFLARE_DNS_POLL_INTERVAL, remaining)):
+                return False, "Monitor detenido durante verificación DNS"
+        return False, "El proceso de cloudflared terminó durante la verificación DNS"
 
     def _check_tunnel_health(self, url: str) -> Tuple[bool, str]:
         """Realiza hasta 2 intentos rápidos a /healthz y respalda con cloudflared /ready + DoH ante fallos de DNS/red local."""
@@ -2234,7 +2280,7 @@ class MainWindow(QMainWindow):
 
         return False, last_error
 
-    def _launch_cloudflared_with_protocol(self, bin_path: str, protocol: str) -> Tuple[bool, List[str]]:
+    def _launch_cloudflared_with_protocol(self, bin_path: str, protocol: str) -> Tuple[bool, List[str], str]:
         """Ejecuta cloudflared con un protocolo específico usando lectura no bloqueante."""
         metrics_port = self._pick_free_local_port()
         metrics_url = f"http://localhost:{metrics_port}"
@@ -2355,41 +2401,71 @@ class MainWindow(QMainWindow):
         if found_url and proc.poll() is None and not self._cloudflared_stop_event.is_set():
             if not registered:
                 _log_debug(f"Túnel activo sin confirmación explícita de registro aún ({protocol}): {found_url}")
+            print("🌐 Verificando propagación DNS del túnel en Cloudflare (1.1.1.1)...")
+            dns_ok, dns_msg = self._wait_for_tunnel_dns_ready(found_url, proc)
+            if not dns_ok:
+                print(f"⚠️ {dns_msg}. Descartando túnel zombie...")
+                _log_debug(f"{dns_msg}. Descartando túnel zombie ({found_url})")
+                self._stop_cloudflared_process()
+                return False, list(recent_lines), "dns_nxdomain"
+
+            print(f"✅ {dns_msg}")
             self.cloudflared_url = found_url
             self.cloudflared_metrics_url = metrics_url
             self._cloudflare_url_synced = self._send_cloudflare_url_to_server(self.cloudflared_url)
-            return True, list(recent_lines)
+            return True, list(recent_lines), ""
 
         self._stop_cloudflared_process()
-        return False, list(recent_lines)
+        return False, list(recent_lines), "startup_failed"
 
     def _start_cloudflared_tunnel(self) -> bool:
-        """Ejecuta cloudflared tunnel con fallback de protocolo (http2 -> quic), extrae la nueva URL y la envía al servidor."""
+        """Ejecuta cloudflared tunnel con fallback de protocolo (http2 -> quic), pre-verifica DNS y envía la URL al servidor."""
         try:
             bin_path = _find_cloudflared_bin() or "cloudflared"
             last_lines: List[str] = []
+            saw_only_nxdomain = False
+            any_attempt_failed_startup = False
 
             for protocol in CLOUDFLARE_PROTOCOLS:
                 if self._cloudflared_stop_event.is_set():
                     return False
 
-                ok, lines = self._launch_cloudflared_with_protocol(bin_path, protocol)
-                if ok:
-                    return True
+                max_protocol_attempts = 2  # Si el subdominio salió zombie NXDOMAIN, reintentar 1 vez con el mismo protocolo
+                for attempt in range(1, max_protocol_attempts + 1):
+                    if self._cloudflared_stop_event.is_set():
+                        return False
 
-                last_lines = lines
-                if lines:
-                    tail_preview = " | ".join(lines[-3:])
-                    print(f"⚠️ Falló túnel con protocolo {protocol}. Últimos logs: {tail_preview}")
-                else:
-                    print(f"⚠️ Falló túnel con protocolo {protocol} (sin salida de cloudflared).")
+                    ok, lines, reason = self._launch_cloudflared_with_protocol(bin_path, protocol)
+                    if ok:
+                        return True
 
-            _log_debug("No se encontró la URL del túnel en la salida de cloudflared")
-            print("ADVERTENCIA: No se pudo extraer la URL del túnel Cloudflare de la salida")
-            if last_lines:
-                print("Últimas líneas de diagnóstico de cloudflared:")
-                for diag_line in last_lines[-5:]:
-                    print(f"  > {diag_line}")
+                    last_lines = lines
+                    if reason == "dns_nxdomain":
+                        saw_only_nxdomain = True
+                        if attempt < max_protocol_attempts:
+                            print(f"🔁 Reintentando con protocolo {protocol} para obtener un nuevo subdominio...")
+                            if self._cloudflared_stop_event.wait(timeout=2):
+                                return False
+                            continue
+                        break
+
+                    any_attempt_failed_startup = True
+                    if lines:
+                        tail_preview = " | ".join(lines[-3:])
+                        print(f"⚠️ Falló túnel con protocolo {protocol}. Últimos logs: {tail_preview}")
+                    else:
+                        print(f"⚠️ Falló túnel con protocolo {protocol} (sin salida de cloudflared).")
+                    break
+
+            if saw_only_nxdomain and not any_attempt_failed_startup:
+                print("ADVERTENCIA: Cloudflare no publicó el DNS de los túneles generados (NXDOMAIN). Se reintentará automáticamente.")
+            else:
+                _log_debug("No se encontró la URL del túnel en la salida de cloudflared")
+                print("ADVERTENCIA: No se pudo extraer la URL del túnel Cloudflare de la salida")
+                if last_lines:
+                    print("Últimas líneas de diagnóstico de cloudflared:")
+                    for diag_line in last_lines[-5:]:
+                        print(f"  > {diag_line}")
             self._stop_cloudflared_process()
             return False
 
