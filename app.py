@@ -54,11 +54,12 @@ CLOUDFLARE_HEALTH_CHECK_TIMEOUT = 15      # Tiempo de espera por intento de /hea
 CLOUDFLARE_URL_WAIT_TIMEOUT = 45          # Tiempo máximo esperando URL de cloudflared por protocolo
 CLOUDFLARE_REGISTER_WAIT_TIMEOUT = 10     # Espera breve tras obtener URL para confirmar registro de conexión
 CLOUDFLARE_MAX_CONSECUTIVE_FAILURES = 4   # Fallos consecutivos de /healthz antes de regenerar túnel
-CLOUDFLARE_PROTOCOLS = ("http2", "quic")  # http2 (TCP 443) primero por estabilidad en redes Windows; fallback a quic
+CLOUDFLARE_PROTOCOLS = ("auto", "http2", "quic")  # auto aprovecha pre-checks nativos; fallback a http2 y quic
 CLOUDFLARE_BACKOFF_INITIAL = 15           # Backoff inicial (s) cuando falla la creación del túnel
 CLOUDFLARE_BACKOFF_MAX = 180              # Backoff máximo (s) para evitar rate-limit de Cloudflare
-CLOUDFLARE_DNS_PROPAGATION_TIMEOUT = 30   # Espera máxima (s) para que 1.1.1.1 publique el subdominio trycloudflare
-CLOUDFLARE_DNS_POLL_INTERVAL = 3          # Intervalo (s) entre consultas DoH durante el arranque
+CLOUDFLARE_DNS_INITIAL_DELAY = 10         # Espera inicial (s) antes de consultar DoH para no envenenar caché negativo (TTL=60)
+CLOUDFLARE_DNS_PROPAGATION_TIMEOUT = 75   # Espera máxima (s) por encima del TTL=60 negativo para publicación DNS trycloudflare
+CLOUDFLARE_DNS_POLL_INTERVAL = 5          # Intervalo (s) entre consultas DoH durante el arranque
 
 SERVERS = {
     "local":     {"label": "Local",                 "base_url": "http://adminbiz.local"},
@@ -2161,12 +2162,15 @@ class MainWindow(QMainWindow):
     def _check_cloudflare_doh_exists(self, hostname: str) -> Optional[bool]:
         if not hostname:
             return None
-        endpoints = ("https://1.1.1.1/dns-query", "https://cloudflare-dns.com/dns-query")
+        endpoints = (
+            "https://1.1.1.1/dns-query",
+            "https://dns.google/resolve",
+            "https://cloudflare-dns.com/dns-query",
+        )
+        saw_nxdomain = False
+        saw_ok_empty = False
         for endpoint in endpoints:
             try:
-                saw_nxdomain = False
-                saw_ok_empty = False
-                endpoint_failed = False
                 for rr_type in ("A", "AAAA"):
                     resp = requests.get(
                         endpoint,
@@ -2175,7 +2179,6 @@ class MainWindow(QMainWindow):
                         timeout=6,
                     )
                     if resp.status_code != 200:
-                        endpoint_failed = True
                         break
                     data = resp.json()
                     status = data.get("Status")
@@ -2186,26 +2189,30 @@ class MainWindow(QMainWindow):
                         saw_nxdomain = True
                     elif status == 0:
                         saw_ok_empty = True
-                if endpoint_failed:
-                    continue
-                if saw_nxdomain or saw_ok_empty:
-                    return False
-                return None
             except Exception as e:
                 _log_debug(f"Watchdog: no se pudo consultar DoH ({endpoint}) para {hostname}: {e}")
                 continue
+        if saw_nxdomain or saw_ok_empty:
+            return False
         return None
 
     def _wait_for_tunnel_dns_ready(self, url: str, proc: subprocess.Popen) -> Tuple[bool, str]:
-        """Hace polling a DoH 1.1.1.1 sin tocar el DNS local de Windows para evitar caché NXDOMAIN."""
+        """Espera un margen inicial y hace polling DoH (1.1.1.1 / dns.google) sin tocar el DNS local de Windows."""
         hostname = urlparse(url).hostname or ""
         if not hostname:
             return False, "Hostname del túnel vacío"
+        if self._cloudflared_stop_event.is_set() or proc.poll() is not None:
+            return False, "El proceso de cloudflared terminó durante la verificación DNS"
+        if CLOUDFLARE_DNS_INITIAL_DELAY > 0:
+            if self._cloudflared_stop_event.wait(timeout=CLOUDFLARE_DNS_INITIAL_DELAY):
+                return False, "Monitor detenido durante espera inicial DNS"
+            if proc.poll() is not None:
+                return False, "El proceso de cloudflared terminó durante la espera inicial DNS"
         deadline = time.time() + CLOUDFLARE_DNS_PROPAGATION_TIMEOUT
         while not self._cloudflared_stop_event.is_set() and proc.poll() is None:
             exists = self._check_cloudflare_doh_exists(hostname)
             if exists is True:
-                return True, "DNS del túnel propagado en Cloudflare (1.1.1.1)"
+                return True, "DNS del túnel propagado en Cloudflare (DoH)"
             if exists is None:
                 return True, "DoH no disponible; continuando sin pre-verificación DNS"
             remaining = deadline - time.time()
@@ -2284,17 +2291,10 @@ class MainWindow(QMainWindow):
         """Ejecuta cloudflared con un protocolo específico usando lectura no bloqueante."""
         metrics_port = self._pick_free_local_port()
         metrics_url = f"http://localhost:{metrics_port}"
-        cmd = [
-            bin_path,
-            "tunnel",
-            "--no-autoupdate",
-            "--protocol",
-            protocol,
-            "--metrics",
-            f"localhost:{metrics_port}",
-            "--url",
-            "http://localhost:8443",
-        ]
+        cmd = [bin_path, "tunnel", "--no-autoupdate"]
+        if protocol != "auto":
+            cmd.extend(["--protocol", protocol])
+        cmd.extend(["--metrics", f"localhost:{metrics_port}", "--url", "http://localhost:8443"])
         _log_debug(f"Ejecutando comando: {' '.join(cmd)}")
         print(f"🔌 Iniciando túnel Cloudflare (protocolo {protocol})...")
 
