@@ -8,6 +8,8 @@ if sys.platform != "win32" and "QT_QPA_PLATFORM" not in os.environ:
 
 import json
 import threading
+import queue
+from collections import deque
 import tempfile
 import subprocess
 import shutil
@@ -41,13 +43,19 @@ except Exception:
 # ==============================
 # Configuración de la aplicación
 # ==============================
-APP_VERSION = "2.0.6"
+APP_VERSION = "2.0.7"
 APP_STATE_FILE = "app_state.json"
 DEBUG_LOG_FILE = os.path.join(os.getcwd(), "print_debug.log")
 
 # Configuración del monitor y ciclo de vida de Cloudflare
-CLOUDFLARE_HEALTH_CHECK_INTERVAL = 60  # Intervalo en segundos para comprobar la salud del túnel
-CLOUDFLARE_HEALTH_CHECK_TIMEOUT = 10   # Tiempo de espera en segundos para la respuesta de /healthz
+CLOUDFLARE_HEALTH_CHECK_INTERVAL = 60     # Intervalo en segundos para comprobar la salud del túnel
+CLOUDFLARE_HEALTH_CHECK_TIMEOUT = 15      # Tiempo de espera por intento de /healthz
+CLOUDFLARE_URL_WAIT_TIMEOUT = 45          # Tiempo máximo esperando URL de cloudflared por protocolo
+CLOUDFLARE_REGISTER_WAIT_TIMEOUT = 10     # Espera breve tras obtener URL para confirmar registro de conexión
+CLOUDFLARE_MAX_CONSECUTIVE_FAILURES = 4   # Fallos consecutivos de /healthz antes de regenerar túnel
+CLOUDFLARE_PROTOCOLS = ("http2", "quic")  # http2 (TCP 443) primero por estabilidad en redes Windows; fallback a quic
+CLOUDFLARE_BACKOFF_INITIAL = 15           # Backoff inicial (s) cuando falla la creación del túnel
+CLOUDFLARE_BACKOFF_MAX = 180              # Backoff máximo (s) para evitar rate-limit de Cloudflare
 
 SERVERS = {
     "local":     {"label": "Local",                 "base_url": "http://adminbiz.local"},
@@ -1983,22 +1991,28 @@ class MainWindow(QMainWindow):
     def _cloudflared_watchdog(self):
         """Supervisa continuamente el ciclo de vida del túnel Cloudflare.
         Valida periódicamente que siga abierto y respondiendo; en caso de caída o expiración,
-        genera automáticamente otro túnel y actualiza su URL en el servidor.
+        genera automáticamente otro túnel con backoff exponencial y actualiza su URL en el servidor.
         """
         _log_debug("Watchdog de Cloudflare iniciado")
         print("🛡️ Iniciando monitor de túnel Cloudflare...")
 
+        consecutive_failures = 0
+        max_failures = CLOUDFLARE_MAX_CONSECUTIVE_FAILURES
+        regen_backoff = CLOUDFLARE_BACKOFF_INITIAL
+
         # 1. Lanzamiento inicial del túnel
         with self._cloudflared_lock:
             if not self._cloudflared_stop_event.is_set():
-                self._start_cloudflared_tunnel()
-
-        consecutive_failures = 0
-        max_failures = 2  # Reintentos fallidos antes de regenerar el túnel
+                if not self._start_cloudflared_tunnel():
+                    print(f"⚠️ [{time.strftime('%H:%M:%S')}] [Watchdog] No se pudo iniciar el túnel. Se reintentará en {regen_backoff}s.")
 
         while not self._cloudflared_stop_event.is_set():
-            # Esperar el intervalo configurado
-            if self._cloudflared_stop_event.wait(timeout=CLOUDFLARE_HEALTH_CHECK_INTERVAL):
+            has_active_tunnel = bool(self.cloudflared_url and self.cloudflared_process is not None)
+            wait_seconds = CLOUDFLARE_HEALTH_CHECK_INTERVAL if has_active_tunnel else regen_backoff
+            if not has_active_tunnel:
+                regen_backoff = min(regen_backoff * 2, CLOUDFLARE_BACKOFF_MAX)
+
+            if self._cloudflared_stop_event.wait(timeout=wait_seconds):
                 break
 
             if not self.httpd:
@@ -2010,6 +2024,7 @@ class MainWindow(QMainWindow):
 
                 ts = time.strftime("%H:%M:%S")
                 print(f"🔍 [{ts}] [Watchdog] Verificando estado del túnel Cloudflare...")
+                should_regenerate = False
 
                 # Comprobación A: El proceso sigue activo
                 proc_alive = (
@@ -2018,14 +2033,16 @@ class MainWindow(QMainWindow):
                 )
 
                 if not proc_alive or not self.cloudflared_url:
+                    should_regenerate = True
                     consecutive_failures += 1
-                    print(f"⚠️ [{ts}] [Watchdog] El proceso de cloudflared no está activo ({consecutive_failures}/{max_failures})")
+                    print(f"⚠️ [{ts}] [Watchdog] El proceso de cloudflared no está activo o no tiene URL. Se regenerará el túnel...")
                     _log_debug("Watchdog: el proceso de cloudflared no está corriendo o no tiene URL.")
                 else:
                     # Comprobación B: Disponibilidad HTTP real a través del túnel público
                     is_healthy, status_msg = self._check_tunnel_health(self.cloudflared_url)
                     if is_healthy:
                         consecutive_failures = 0
+                        regen_backoff = CLOUDFLARE_BACKOFF_INITIAL
                         print(f"🟢 [{ts}] [Watchdog] Túnel Cloudflare activo y disponible: {self.cloudflared_url} ({status_msg})")
                         _log_debug(f"Watchdog: túnel {self.cloudflared_url} verificado y funcionando: {status_msg}")
                         # Si quedó una sincronización pendiente con el backend, reintentarla
@@ -2036,9 +2053,11 @@ class MainWindow(QMainWindow):
                         consecutive_failures += 1
                         print(f"⚠️ [{ts}] [Watchdog] Falló comprobación del túnel ({consecutive_failures}/{max_failures}): {status_msg}")
                         _log_debug(f"Watchdog: fallo al validar túnel {self.cloudflared_url} ({consecutive_failures}/{max_failures}): {status_msg}")
+                        if consecutive_failures >= max_failures:
+                            should_regenerate = True
 
-                # Si se superó el umbral de fallos consecutivos, regenerar el túnel
-                if consecutive_failures >= max_failures:
+                # Si el proceso murió o se superó el umbral de fallos consecutivos, regenerar el túnel
+                if should_regenerate:
                     print(f"🔄 [{ts}] [Watchdog] El túnel no responde o ha expirado. Regenerando nuevo túnel...")
                     _log_debug("Watchdog: regenerando túnel Cloudflare...")
                     self._stop_cloudflared_process()
@@ -2051,118 +2070,187 @@ class MainWindow(QMainWindow):
                     if success:
                         print(f"✅ [{time.strftime('%H:%M:%S')}] [Watchdog] Nuevo túnel generado y registrado: {self.cloudflared_url}")
                         consecutive_failures = 0
+                        regen_backoff = CLOUDFLARE_BACKOFF_INITIAL
                     else:
-                        print(f"❌ [{time.strftime('%H:%M:%S')}] [Watchdog] No se pudo obtener la URL del nuevo túnel. Se reintentará en el siguiente ciclo.")
-                        consecutive_failures = max_failures
+                        print(f"❌ [{time.strftime('%H:%M:%S')}] [Watchdog] No se pudo obtener la URL del nuevo túnel. Próximo reintento en {regen_backoff}s.")
 
         _log_debug("Watchdog de Cloudflare detenido.")
 
     def _check_tunnel_health(self, url: str) -> Tuple[bool, str]:
-        """Realiza una petición HTTP al endpoint /healthz del túnel público para verificar que esté vivo."""
+        """Realiza hasta 2 intentos rápidos al endpoint /healthz del túnel público para verificar que esté vivo."""
         if not url:
             return False, "URL no configurada"
         health_url = f"{url.rstrip('/')}/healthz"
-        try:
-            resp = requests.get(
-                health_url,
-                timeout=CLOUDFLARE_HEALTH_CHECK_TIMEOUT,
-                headers={
-                    "User-Agent": "ComandarServer-Watchdog/1.0",
-                    "cf-tunnel-skip-bypass": "true"
-                }
-            )
-            if resp.status_code == 200:
-                return True, f"HTTP {resp.status_code} OK"
-            _log_debug(f"Watchdog: código HTTP {resp.status_code} desde {health_url}")
-            return False, f"HTTP {resp.status_code}"
-        except requests.exceptions.Timeout:
-            return False, f"Timeout ({CLOUDFLARE_HEALTH_CHECK_TIMEOUT}s)"
-        except requests.exceptions.ConnectionError as ce:
-            return False, f"Error de conexión ({type(ce).__name__})"
-        except Exception as e:
-            _log_debug(f"Watchdog: error al validar {health_url}: {e}")
-            return False, str(e)
+        max_attempts = 2
+        last_error = "Error desconocido"
+
+        for attempt in range(1, max_attempts + 1):
+            try:
+                resp = requests.get(
+                    health_url,
+                    timeout=CLOUDFLARE_HEALTH_CHECK_TIMEOUT,
+                    headers={
+                        "User-Agent": "ComandarServer-Watchdog/1.0",
+                        "cf-tunnel-skip-bypass": "true",
+                        "Connection": "close",
+                    }
+                )
+                if resp.status_code == 200:
+                    return True, f"HTTP {resp.status_code} OK"
+                _log_debug(f"Watchdog: código HTTP {resp.status_code} desde {health_url} (intento {attempt}/{max_attempts})")
+                last_error = f"HTTP {resp.status_code}"
+            except requests.exceptions.Timeout:
+                last_error = f"Timeout ({CLOUDFLARE_HEALTH_CHECK_TIMEOUT}s)"
+            except requests.exceptions.ConnectionError as ce:
+                detail = str(ce).replace("\n", " ").strip()
+                if len(detail) > 140:
+                    detail = detail[:137] + "..."
+                last_error = f"Error de conexión ({type(ce).__name__}): {detail}" if detail else f"Error de conexión ({type(ce).__name__})"
+            except Exception as e:
+                _log_debug(f"Watchdog: error al validar {health_url}: {e}")
+                last_error = str(e)
+
+            if attempt < max_attempts and self._cloudflared_stop_event.wait(timeout=3):
+                return False, "Monitor detenido"
+
+        return False, last_error
+
+    def _launch_cloudflared_with_protocol(self, bin_path: str, protocol: str) -> Tuple[bool, List[str]]:
+        """Ejecuta cloudflared con un protocolo específico usando lectura no bloqueante."""
+        cmd = [bin_path, "tunnel", "--no-autoupdate", "--protocol", protocol, "--url", "http://localhost:8443"]
+        _log_debug(f"Ejecutando comando: {' '.join(cmd)}")
+        print(f"🔌 Iniciando túnel Cloudflare (protocolo {protocol})...")
+
+        creation_flags = 0
+        if sys.platform == "win32":
+            creation_flags = subprocess.CREATE_NO_WINDOW
+
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            creationflags=creation_flags,
+        )
+        self.cloudflared_process = proc
+
+        line_queue: "queue.Queue[Optional[str]]" = queue.Queue()
+        stop_enqueue = threading.Event()
+
+        def _read_and_drain():
+            try:
+                if proc and proc.stdout:
+                    for raw_line in iter(proc.stdout.readline, ""):
+                        if not raw_line:
+                            break
+                        if not stop_enqueue.is_set():
+                            line_queue.put(raw_line)
+                        else:
+                            _log_debug(f"Cloudflared ({protocol}): {raw_line.strip()}")
+            except Exception:
+                pass
+            finally:
+                if not stop_enqueue.is_set():
+                    line_queue.put(None)
+
+        t_reader = threading.Thread(target=_read_and_drain, daemon=True)
+        t_reader.start()
+
+        url_pattern = re.compile(r'https://[a-zA-Z0-9-]+\.trycloudflare\.com')
+        recent_lines: "deque[str]" = deque(maxlen=10)
+        found_url: Optional[str] = None
+        registered = False
+        start_time = time.time()
+        register_deadline: Optional[float] = None
+        eof_reached = False
+
+        while not self._cloudflared_stop_event.is_set():
+            now = time.time()
+            if not found_url:
+                if now - start_time >= CLOUDFLARE_URL_WAIT_TIMEOUT:
+                    _log_debug(f"Timeout ({CLOUDFLARE_URL_WAIT_TIMEOUT}s) esperando URL de cloudflared ({protocol})")
+                    break
+            elif register_deadline is not None and now >= register_deadline:
+                _log_debug(f"URL obtenida ({protocol}) sin mensaje de registro en {CLOUDFLARE_REGISTER_WAIT_TIMEOUT}s; continuando.")
+                break
+
+            try:
+                line = line_queue.get(timeout=0.5)
+            except queue.Empty:
+                if proc.poll() is not None:
+                    break
+                continue
+
+            if line is None:
+                eof_reached = True
+                break
+
+            stripped = line.strip()
+            if stripped:
+                recent_lines.append(stripped)
+                _log_debug(f"Cloudflared ({protocol}): {stripped}")
+
+            if not found_url:
+                match = url_pattern.search(stripped)
+                if match:
+                    found_url = match.group(0)
+                    register_deadline = time.time() + CLOUDFLARE_REGISTER_WAIT_TIMEOUT
+                    print(f"URL del túnel Cloudflare encontrada ({protocol}): {found_url}")
+                    _log_debug(f"URL del túnel Cloudflare ({protocol}): {found_url}")
+            elif "registered tunnel connection" in stripped.lower():
+                registered = True
+                print(f"✅ Conexión del túnel Cloudflare registrada ({protocol})")
+                _log_debug(f"Conexión del túnel registrada ({protocol})")
+                break
+
+            if eof_reached or proc.poll() is not None:
+                break
+
+        stop_enqueue.set()
+
+        if found_url and proc.poll() is None and not self._cloudflared_stop_event.is_set():
+            if not registered:
+                _log_debug(f"Túnel activo sin confirmación explícita de registro aún ({protocol}): {found_url}")
+            self.cloudflared_url = found_url
+            self._cloudflare_url_synced = self._send_cloudflare_url_to_server(self.cloudflared_url)
+            return True, list(recent_lines)
+
+        self._stop_cloudflared_process()
+        return False, list(recent_lines)
 
     def _start_cloudflared_tunnel(self) -> bool:
-        """Ejecuta cloudflared tunnel, extrae la nueva URL y la envía al servidor."""
+        """Ejecuta cloudflared tunnel con fallback de protocolo (http2 -> quic), extrae la nueva URL y la envía al servidor."""
         try:
             bin_path = _find_cloudflared_bin() or "cloudflared"
-            cmd = [bin_path, "tunnel", "--url", "http://localhost:8443"]
-            _log_debug(f"Ejecutando comando: {' '.join(cmd)}")
-            
-            creation_flags = 0
-            if sys.platform == "win32":
-                creation_flags = subprocess.CREATE_NO_WINDOW
-            
-            self.cloudflared_process = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
-                universal_newlines=True,
-                creationflags=creation_flags
-            )
-            
-            # Leer la salida para encontrar la URL generada
-            url_pattern = re.compile(r'https://[a-zA-Z0-9-]+\.trycloudflare\.com')
-            url_found = False
-            max_lines = 150
-            line_count = 0
-            start_time = time.time()
-            max_wait_seconds = 40
-            
-            while (
-                self.cloudflared_process.poll() is None
-                and not url_found
-                and line_count < max_lines
-                and not self._cloudflared_stop_event.is_set()
-            ):
-                if time.time() - start_time > max_wait_seconds:
-                    _log_debug("Timeout alcanzado esperando URL de cloudflared")
-                    break
+            last_lines: List[str] = []
 
-                line = self.cloudflared_process.stdout.readline()
-                if not line:
-                    time.sleep(0.1)
-                    continue
-                
-                line_count += 1
-                match = url_pattern.search(line)
-                if match:
-                    self.cloudflared_url = match.group(0)
-                    url_found = True
-                    print(f"URL del túnel Cloudflare encontrada: {self.cloudflared_url}")
-                    _log_debug(f"URL del túnel Cloudflare: {self.cloudflared_url}")
-                    break
-                
-                _log_debug(f"Cloudflared output: {line.strip()}")
-            
-            if url_found and self.cloudflared_url:
-                # Iniciar hilo para drenar stdout continuamente y evitar que el búfer de tubería bloquee cloudflared
-                proc = self.cloudflared_process
-                def _drain_stdout():
-                    try:
-                        if proc and proc.stdout:
-                            for l in iter(proc.stdout.readline, ''):
-                                if not l:
-                                    break
-                                _log_debug(f"Cloudflared: {l.strip()}")
-                    except Exception:
-                        pass
-                
-                t_drain = threading.Thread(target=_drain_stdout, daemon=True)
-                t_drain.start()
+            for protocol in CLOUDFLARE_PROTOCOLS:
+                if self._cloudflared_stop_event.is_set():
+                    return False
 
-                # Enviar la URL al servidor remoto y registrar sincronización
-                self._cloudflare_url_synced = self._send_cloudflare_url_to_server(self.cloudflared_url)
-                return True
-            else:
-                _log_debug("No se encontró la URL del túnel en la salida de cloudflared")
-                print("ADVERTENCIA: No se pudo extraer la URL del túnel Cloudflare de la salida")
-                self._stop_cloudflared_process()
-                return False
-                
+                ok, lines = self._launch_cloudflared_with_protocol(bin_path, protocol)
+                if ok:
+                    return True
+
+                last_lines = lines
+                if lines:
+                    tail_preview = " | ".join(lines[-3:])
+                    print(f"⚠️ Falló túnel con protocolo {protocol}. Últimos logs: {tail_preview}")
+                else:
+                    print(f"⚠️ Falló túnel con protocolo {protocol} (sin salida de cloudflared).")
+
+            _log_debug("No se encontró la URL del túnel en la salida de cloudflared")
+            print("ADVERTENCIA: No se pudo extraer la URL del túnel Cloudflare de la salida")
+            if last_lines:
+                print("Últimas líneas de diagnóstico de cloudflared:")
+                for diag_line in last_lines[-5:]:
+                    print(f"  > {diag_line}")
+            self._stop_cloudflared_process()
+            return False
+
         except FileNotFoundError:
             error_msg = "cloudflared no se encuentra en el PATH. Por favor, instálalo."
             print(f"ERROR: {error_msg}")
