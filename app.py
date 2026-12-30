@@ -49,17 +49,17 @@ APP_STATE_FILE = "app_state.json"
 DEBUG_LOG_FILE = os.path.join(os.getcwd(), "print_debug.log")
 
 # Configuración del monitor y ciclo de vida de Cloudflare
-CLOUDFLARE_HEALTH_CHECK_INTERVAL = 60     # Intervalo en segundos para comprobar la salud del túnel
-CLOUDFLARE_HEALTH_CHECK_TIMEOUT = 15      # Tiempo de espera por intento de /healthz
-CLOUDFLARE_URL_WAIT_TIMEOUT = 45          # Tiempo máximo esperando URL de cloudflared por protocolo
-CLOUDFLARE_REGISTER_WAIT_TIMEOUT = 10     # Espera breve tras obtener URL para confirmar registro de conexión
-CLOUDFLARE_MAX_CONSECUTIVE_FAILURES = 4   # Fallos consecutivos de /healthz antes de regenerar túnel
-CLOUDFLARE_PROTOCOLS = ("auto", "http2", "quic")  # auto aprovecha pre-checks nativos; fallback a http2 y quic
-CLOUDFLARE_BACKOFF_INITIAL = 15           # Backoff inicial (s) cuando falla la creación del túnel
-CLOUDFLARE_BACKOFF_MAX = 180              # Backoff máximo (s) para evitar rate-limit de Cloudflare
-CLOUDFLARE_DNS_INITIAL_DELAY = 10         # Espera inicial (s) antes de consultar DoH para no envenenar caché negativo (TTL=60)
-CLOUDFLARE_DNS_PROPAGATION_TIMEOUT = 75   # Espera máxima (s) por encima del TTL=60 negativo para publicación DNS trycloudflare
-CLOUDFLARE_DNS_POLL_INTERVAL = 5          # Intervalo (s) entre consultas DoH durante el arranque
+CLOUDFLARE_HEALTH_CHECK_INTERVAL = 60       # Intervalo en segundos para comprobar la salud del túnel
+CLOUDFLARE_HEALTH_CHECK_TIMEOUT = 15        # Tiempo de espera por intento de /healthz
+CLOUDFLARE_URL_WAIT_TIMEOUT = 45            # Tiempo máximo esperando URL de cloudflared
+CLOUDFLARE_REGISTER_WAIT_TIMEOUT = 25       # Espera tras obtener URL para confirmar registro (permite auto-fallback quic->http2)
+CLOUDFLARE_MAX_CONSECUTIVE_FAILURES = 4     # Fallos consecutivos de /healthz antes de regenerar túnel
+CLOUDFLARE_PROTOCOLS = ("auto", "http2")    # auto ya intenta quic->http2; fallback explícito a http2 solo ante fallo de transporte al edge
+CLOUDFLARE_BACKOFF_INITIAL = 30             # Backoff inicial (s) cuando falla la creación del túnel
+CLOUDFLARE_BACKOFF_MAX = 300                # Backoff máximo (s) para evitar rate-limit de Cloudflare
+CLOUDFLARE_RATE_LIMIT_BACKOFF_INITIAL = 120 # Cooldown inicial (s) ante HTTP 429 de api.trycloudflare.com
+CLOUDFLARE_RATE_LIMIT_BACKOFF_MAX = 300     # Cooldown máximo (s) ante HTTP 429 (5 min)
+CLOUDFLARE_DNS_WARMUP_GRACE_SECONDS = 180   # Margen inicial (3 min) tolerando propagación DNS lenta en trycloudflare si /ready está OK
 
 SERVERS = {
     "local":     {"label": "Local",                 "base_url": "http://adminbiz.local"},
@@ -1894,6 +1894,8 @@ class MainWindow(QMainWindow):
         self._cloudflared_stop_event = threading.Event()
         self._cloudflared_lock = threading.Lock()
         self._cloudflare_url_synced: bool = False
+        self._tunnel_started_at: float = 0.0
+        self._last_tunnel_error_reason: str = ""
 
         self._setup_tray()
 
@@ -1993,6 +1995,37 @@ class MainWindow(QMainWindow):
         self.cloudflared_thread = threading.Thread(target=self._cloudflared_watchdog, daemon=True)
         self.cloudflared_thread.start()
 
+    @staticmethod
+    def _compute_retry_wait(current_backoff: int, reason: str) -> Tuple[int, int]:
+        if reason == "rate_limited":
+            wait_s = max(current_backoff, CLOUDFLARE_RATE_LIMIT_BACKOFF_INITIAL)
+            next_backoff = min(wait_s * 2, CLOUDFLARE_RATE_LIMIT_BACKOFF_MAX)
+        else:
+            wait_s = current_backoff
+            next_backoff = min(current_backoff * 2, CLOUDFLARE_BACKOFF_MAX)
+        return wait_s, next_backoff
+
+    @staticmethod
+    def _is_rate_limited_output(lines: List[str]) -> bool:
+        joined = "\n".join(lines).lower()
+        return any(
+            marker in joined
+            for marker in ("status 429", "429 too many requests", "too many requests", "rate limit")
+        )
+
+    @staticmethod
+    def _is_transport_error_output(lines: List[str]) -> bool:
+        joined = "\n".join(lines).lower()
+        return any(
+            marker in joined
+            for marker in (
+                "failed to dial a quic",
+                "failed to dial",
+                "no recent network activity",
+                "context deadline exceeded",
+            )
+        ) or bool(re.search(r"\b(quic|udp)\b", joined))
+
     def _cloudflared_watchdog(self):
         """Supervisa continuamente el ciclo de vida del túnel Cloudflare.
         Valida periódicamente que siga abierto y respondiendo; en caso de caída o expiración,
@@ -2005,20 +2038,17 @@ class MainWindow(QMainWindow):
         consecutive_failures = 0
         max_failures = CLOUDFLARE_MAX_CONSECUTIVE_FAILURES
         regen_backoff = CLOUDFLARE_BACKOFF_INITIAL
+        next_wait = CLOUDFLARE_HEALTH_CHECK_INTERVAL
 
         # 1. Lanzamiento inicial del túnel
         with self._cloudflared_lock:
             if not self._cloudflared_stop_event.is_set():
                 if not self._start_cloudflared_tunnel():
-                    print(f"⚠️ [{time.strftime('%H:%M:%S')}] [Watchdog] No se pudo iniciar el túnel. Se reintentará en {regen_backoff}s.")
+                    next_wait, regen_backoff = self._compute_retry_wait(regen_backoff, self._last_tunnel_error_reason)
+                    print(f"⚠️ [{time.strftime('%H:%M:%S')}] [Watchdog] No se pudo iniciar el túnel. Se reintentará en {next_wait}s.")
 
         while not self._cloudflared_stop_event.is_set():
-            has_active_tunnel = bool(self.cloudflared_url and self.cloudflared_process is not None)
-            wait_seconds = CLOUDFLARE_HEALTH_CHECK_INTERVAL if has_active_tunnel else regen_backoff
-            if not has_active_tunnel:
-                regen_backoff = min(regen_backoff * 2, CLOUDFLARE_BACKOFF_MAX)
-
-            if self._cloudflared_stop_event.wait(timeout=wait_seconds):
+            if self._cloudflared_stop_event.wait(timeout=next_wait):
                 break
 
             if not self.httpd:
@@ -2050,6 +2080,7 @@ class MainWindow(QMainWindow):
                     if is_healthy:
                         consecutive_failures = 0
                         regen_backoff = CLOUDFLARE_BACKOFF_INITIAL
+                        next_wait = CLOUDFLARE_HEALTH_CHECK_INTERVAL
                         print(f"🟢 [{ts}] [Watchdog] Túnel Cloudflare activo y disponible: {self.cloudflared_url} ({status_msg})")
                         _log_debug(f"Watchdog: túnel {self.cloudflared_url} verificado y funcionando: {status_msg}")
                         # Si quedó una sincronización pendiente con el backend, reintentarla
@@ -2062,6 +2093,8 @@ class MainWindow(QMainWindow):
                         _log_debug(f"Watchdog: fallo al validar túnel {self.cloudflared_url} ({consecutive_failures}/{max_failures}): {status_msg}")
                         if consecutive_failures >= max_failures:
                             should_regenerate = True
+                        else:
+                            next_wait = CLOUDFLARE_HEALTH_CHECK_INTERVAL
 
                 # Si el proceso murió o se superó el umbral de fallos consecutivos, regenerar el túnel
                 if should_regenerate:
@@ -2078,8 +2111,10 @@ class MainWindow(QMainWindow):
                         print(f"✅ [{time.strftime('%H:%M:%S')}] [Watchdog] Nuevo túnel generado y registrado: {self.cloudflared_url}")
                         consecutive_failures = 0
                         regen_backoff = CLOUDFLARE_BACKOFF_INITIAL
+                        next_wait = CLOUDFLARE_HEALTH_CHECK_INTERVAL
                     else:
-                        print(f"❌ [{time.strftime('%H:%M:%S')}] [Watchdog] No se pudo obtener la URL del nuevo túnel. Próximo reintento en {regen_backoff}s.")
+                        next_wait, regen_backoff = self._compute_retry_wait(regen_backoff, self._last_tunnel_error_reason)
+                        print(f"❌ [{time.strftime('%H:%M:%S')}] [Watchdog] No se pudo obtener la URL del nuevo túnel. Próximo reintento en {next_wait}s.")
 
         _log_debug("Watchdog de Cloudflare detenido.")
 
@@ -2165,7 +2200,6 @@ class MainWindow(QMainWindow):
         endpoints = (
             "https://1.1.1.1/dns-query",
             "https://dns.google/resolve",
-            "https://cloudflare-dns.com/dns-query",
         )
         saw_nxdomain = False
         saw_ok_empty = False
@@ -2195,32 +2229,6 @@ class MainWindow(QMainWindow):
         if saw_nxdomain or saw_ok_empty:
             return False
         return None
-
-    def _wait_for_tunnel_dns_ready(self, url: str, proc: subprocess.Popen) -> Tuple[bool, str]:
-        """Espera un margen inicial y hace polling DoH (1.1.1.1 / dns.google) sin tocar el DNS local de Windows."""
-        hostname = urlparse(url).hostname or ""
-        if not hostname:
-            return False, "Hostname del túnel vacío"
-        if self._cloudflared_stop_event.is_set() or proc.poll() is not None:
-            return False, "El proceso de cloudflared terminó durante la verificación DNS"
-        if CLOUDFLARE_DNS_INITIAL_DELAY > 0:
-            if self._cloudflared_stop_event.wait(timeout=CLOUDFLARE_DNS_INITIAL_DELAY):
-                return False, "Monitor detenido durante espera inicial DNS"
-            if proc.poll() is not None:
-                return False, "El proceso de cloudflared terminó durante la espera inicial DNS"
-        deadline = time.time() + CLOUDFLARE_DNS_PROPAGATION_TIMEOUT
-        while not self._cloudflared_stop_event.is_set() and proc.poll() is None:
-            exists = self._check_cloudflare_doh_exists(hostname)
-            if exists is True:
-                return True, "DNS del túnel propagado en Cloudflare (DoH)"
-            if exists is None:
-                return True, "DoH no disponible; continuando sin pre-verificación DNS"
-            remaining = deadline - time.time()
-            if remaining <= 0:
-                return False, f"Cloudflare no publicó el DNS de {hostname} en {CLOUDFLARE_DNS_PROPAGATION_TIMEOUT}s (NXDOMAIN)"
-            if self._cloudflared_stop_event.wait(timeout=min(CLOUDFLARE_DNS_POLL_INTERVAL, remaining)):
-                return False, "Monitor detenido durante verificación DNS"
-        return False, "El proceso de cloudflared terminó durante la verificación DNS"
 
     def _check_tunnel_health(self, url: str) -> Tuple[bool, str]:
         """Realiza hasta 2 intentos rápidos a /healthz y respalda con cloudflared /ready + DoH ante fallos de DNS/red local."""
@@ -2277,7 +2285,12 @@ class MainWindow(QMainWindow):
                 hostname = urlparse(url).hostname or ""
                 doh_exists = self._check_cloudflare_doh_exists(hostname)
                 if doh_exists is False:
-                    return False, f"Túnel expirado en Cloudflare (NXDOMAIN) | {last_error}"
+                    started_at = getattr(self, "_tunnel_started_at", 0.0) or 0.0
+                    tunnel_age = time.time() - started_at
+                    if started_at > 0 and tunnel_age < CLOUDFLARE_DNS_WARMUP_GRACE_SECONDS:
+                        remaining = int(CLOUDFLARE_DNS_WARMUP_GRACE_SECONDS - tunnel_age)
+                        return True, f"Edge OK ({ready_msg}); esperando propagación DNS de trycloudflare.com (gracia restante: {remaining}s)"
+                    return False, f"Túnel expirado o sin DNS en Cloudflare (NXDOMAIN) | {last_error}"
                 if doh_exists is True:
                     return True, f"Edge OK ({ready_msg}); DNS/red local no alcanzó URL pública ({last_error})"
                 err_lower = last_error.lower()
@@ -2399,69 +2412,78 @@ class MainWindow(QMainWindow):
         stop_enqueue.set()
 
         if found_url and proc.poll() is None and not self._cloudflared_stop_event.is_set():
+            self.cloudflared_metrics_url = metrics_url
             if not registered:
-                _log_debug(f"Túnel activo sin confirmación explícita de registro aún ({protocol}): {found_url}")
-            print("🌐 Verificando propagación DNS del túnel en Cloudflare (1.1.1.1)...")
-            dns_ok, dns_msg = self._wait_for_tunnel_dns_ready(found_url, proc)
-            if not dns_ok:
-                print(f"⚠️ {dns_msg}. Descartando túnel zombie...")
-                _log_debug(f"{dns_msg}. Descartando túnel zombie ({found_url})")
-                self._stop_cloudflared_process()
-                return False, list(recent_lines), "dns_nxdomain"
+                ready_ok, ready_conns, ready_msg = self._check_cloudflared_ready()
+                if not ready_ok and protocol == "auto" and self._is_transport_error_output(list(recent_lines)):
+                    _log_debug(f"Túnel ({protocol}) sin conexiones listas tras {CLOUDFLARE_REGISTER_WAIT_TIMEOUT}s ({ready_msg}); intentando fallback de protocolo.")
+                    self._stop_cloudflared_process()
+                    return False, list(recent_lines), "transport_failed"
+                if ready_ok:
+                    print(f"✅ Conexión del túnel Cloudflare confirmada vía /ready ({protocol}: {ready_msg})")
+                else:
+                    _log_debug(f"Túnel activo sin confirmación explícita de registro aún ({protocol}): {found_url}")
 
-            print(f"✅ {dns_msg}")
             self.cloudflared_url = found_url
             self.cloudflared_metrics_url = metrics_url
+            self._tunnel_started_at = time.time()
             self._cloudflare_url_synced = self._send_cloudflare_url_to_server(self.cloudflared_url)
             return True, list(recent_lines), ""
 
+        lines_snapshot = list(recent_lines)
         self._stop_cloudflared_process()
-        return False, list(recent_lines), "startup_failed"
+        if self._is_rate_limited_output(lines_snapshot):
+            return False, lines_snapshot, "rate_limited"
+        if not found_url:
+            return False, lines_snapshot, "provisioning_failed"
+        return False, lines_snapshot, "transport_failed"
 
     def _start_cloudflared_tunnel(self) -> bool:
-        """Ejecuta cloudflared tunnel con fallback de protocolo (http2 -> quic), pre-verifica DNS y envía la URL al servidor."""
+        """Ejecuta cloudflared tunnel con fallback auto -> http2 solo ante fallo de transporte al edge y corta ante HTTP 429 o error de aprovisionamiento."""
         try:
             bin_path = _find_cloudflared_bin() or "cloudflared"
             last_lines: List[str] = []
-            saw_only_nxdomain = False
-            any_attempt_failed_startup = False
+            self._last_tunnel_error_reason = ""
 
-            for protocol in CLOUDFLARE_PROTOCOLS:
+            for idx, protocol in enumerate(CLOUDFLARE_PROTOCOLS):
                 if self._cloudflared_stop_event.is_set():
                     return False
 
-                max_protocol_attempts = 2  # Si el subdominio salió zombie NXDOMAIN, reintentar 1 vez con el mismo protocolo
-                for attempt in range(1, max_protocol_attempts + 1):
-                    if self._cloudflared_stop_event.is_set():
-                        return False
+                ok, lines, reason = self._launch_cloudflared_with_protocol(bin_path, protocol)
+                if ok:
+                    self._last_tunnel_error_reason = ""
+                    return True
 
-                    ok, lines, reason = self._launch_cloudflared_with_protocol(bin_path, protocol)
-                    if ok:
-                        return True
+                last_lines = lines
+                self._last_tunnel_error_reason = reason
 
-                    last_lines = lines
-                    if reason == "dns_nxdomain":
-                        saw_only_nxdomain = True
-                        if attempt < max_protocol_attempts:
-                            print(f"🔁 Reintentando con protocolo {protocol} para obtener un nuevo subdominio...")
-                            if self._cloudflared_stop_event.wait(timeout=2):
-                                return False
-                            continue
-                        break
-
-                    any_attempt_failed_startup = True
-                    if lines:
-                        tail_preview = " | ".join(lines[-3:])
-                        print(f"⚠️ Falló túnel con protocolo {protocol}. Últimos logs: {tail_preview}")
-                    else:
-                        print(f"⚠️ Falló túnel con protocolo {protocol} (sin salida de cloudflared).")
+                if reason == "rate_limited":
+                    print("⏳ Cloudflare limitó temporalmente la creación de túneles rápidos (HTTP 429). Deteniendo reintentos inmediatos para permitir que se levante el bloqueo.")
                     break
 
-            if saw_only_nxdomain and not any_attempt_failed_startup:
-                print("ADVERTENCIA: Cloudflare no publicó el DNS de los túneles generados (NXDOMAIN). Se reintentará automáticamente.")
-            else:
-                _log_debug("No se encontró la URL del túnel en la salida de cloudflared")
-                print("ADVERTENCIA: No se pudo extraer la URL del túnel Cloudflare de la salida")
+                if reason == "provisioning_failed":
+                    if lines:
+                        tail_preview = " | ".join(lines[-3:])
+                        print(f"⚠️ Falló el aprovisionamiento del túnel Cloudflare ({protocol}). Últimos logs: {tail_preview}")
+                    else:
+                        print(f"⚠️ Falló el aprovisionamiento del túnel Cloudflare ({protocol}) (sin salida de cloudflared).")
+                    break
+
+                if reason == "transport_failed":
+                    if lines:
+                        tail_preview = " | ".join(lines[-3:])
+                        print(f"⚠️ Falló la conexión al edge con protocolo {protocol}. Últimos logs: {tail_preview}")
+                    else:
+                        print(f"⚠️ Falló la conexión al edge con protocolo {protocol} (sin salida de cloudflared).")
+                    if idx + 1 < len(CLOUDFLARE_PROTOCOLS):
+                        next_proto = CLOUDFLARE_PROTOCOLS[idx + 1]
+                        print(f"🔁 Reintentando con protocolo {next_proto}...")
+                        if self._cloudflared_stop_event.wait(timeout=3):
+                            return False
+
+            if self._last_tunnel_error_reason != "rate_limited":
+                _log_debug("No se pudo iniciar el túnel Cloudflare")
+                print("ADVERTENCIA: No se pudo iniciar el túnel Cloudflare")
                 if last_lines:
                     print("Últimas líneas de diagnóstico de cloudflared:")
                     for diag_line in last_lines[-5:]:
@@ -2501,6 +2523,7 @@ class MainWindow(QMainWindow):
             self.cloudflared_process = None
             self.cloudflared_url = None
             self.cloudflared_metrics_url = None
+            self._tunnel_started_at = 0.0
 
     def _send_cloudflare_url_to_server(self, url: str) -> bool:
         """Envía la URL de cloudflared y la agencia al servidor mediante API"""
